@@ -1,0 +1,100 @@
+import math
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _qkv_rope_kernel(
+    qkv_ptr, bias_ptr, pos_ptr, q_ptr, k_ptr, v_ptr,
+    stride_qkv_t, stride_qkv_d, stride_pos,
+    NUM_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    TWO_LOG2_BASE_OVER_ROPE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    total_heads: tl.constexpr = NUM_HEADS + 2 * NUM_KV_HEADS
+    t = pid // total_heads
+    h = pid % total_heads
+    n_qk: tl.constexpr = NUM_HEADS * HEAD_DIM
+    kv_n: tl.constexpr = NUM_KV_HEADS * HEAD_DIM
+
+    is_q = h < NUM_HEADS
+    is_k = (h >= NUM_HEADS) & (h < NUM_HEADS + NUM_KV_HEADS)
+    is_v = h >= NUM_HEADS + NUM_KV_HEADS
+    local_h = tl.where(is_q, h, tl.where(is_k, h - NUM_HEADS, h - NUM_HEADS - NUM_KV_HEADS))
+    col_base = tl.where(is_q, 0, tl.where(is_k, n_qk, n_qk + kv_n)) + local_h * HEAD_DIM
+
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < HEAD_DIM
+    src_base = t * stride_qkv_t + (col_base + offs) * stride_qkv_d
+    x = tl.load(qkv_ptr + src_base, mask=mask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        b = tl.load(bias_ptr + (col_base + offs) * stride_qkv_d, mask=mask, other=0.0).to(tl.float32)
+        x = x + b
+
+    half: tl.constexpr = ROPE_DIM // 2
+    pair = tl.where(offs < half, offs + half, offs - half)
+    pmask = mask & (offs < ROPE_DIM)
+    x_pair = tl.load(qkv_ptr + t * stride_qkv_t + (col_base + pair) * stride_qkv_d, mask=pmask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        b_pair = tl.load(bias_ptr + (col_base + pair) * stride_qkv_d, mask=pmask, other=0.0).to(tl.float32)
+        x_pair = x_pair + b_pair
+
+    m = offs % half
+    inv_freq = tl.inline_asm_elementwise(
+        "v_exp_f32 $0, $1", "=v,v",
+        [-m.to(tl.float32) * TWO_LOG2_BASE_OVER_ROPE],
+        dtype=tl.float32, is_pure=True, pack=1,
+    )
+    pos = tl.load(pos_ptr + t * stride_pos).to(tl.float32)
+    theta = pos * inv_freq
+    c = tl.inline_asm_elementwise("v_cos_f32 $0, $1", "=v,v", [theta], dtype=tl.float32, is_pure=True, pack=1)
+    s = tl.inline_asm_elementwise("v_sin_f32 $0, $1", "=v,v", [theta], dtype=tl.float32, is_pure=True, pack=1)
+    x_rot = tl.where(offs < half, x * c - x_pair * s, x * c + x_pair * s)
+    y = tl.where(offs < ROPE_DIM, x_rot, x)
+    y = tl.where(is_v, x, y)
+    y_cast = y.to(q_ptr.dtype.element_ty)
+
+    q_addr = q_ptr + (t * NUM_HEADS + h) * HEAD_DIM + offs
+    tl.store(q_addr, y_cast, mask=mask & is_q)
+    k_addr = k_ptr + (t * NUM_KV_HEADS + (h - NUM_HEADS)) * HEAD_DIM + offs
+    tl.store(k_addr, y_cast, mask=mask & is_k)
+    v_addr = v_ptr + (t * NUM_KV_HEADS + (h - NUM_HEADS - NUM_KV_HEADS)) * HEAD_DIM + offs
+    tl.store(v_addr, y_cast, mask=mask & is_v)
+
+class Model(nn.Module):
+
+    def __init__(self, num_heads: int, num_kv_heads: int, head_dim: int, rope_dim: int, rope_base: float=10000.0) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.rope_dim = rope_dim
+        self.rope_base = rope_base
+
+    def forward(self, qkv: torch.Tensor, positions: torch.Tensor, qkv_bias: torch.Tensor | None=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        T = qkv.shape[0]
+        H = self.num_heads
+        KVH = self.num_kv_heads
+        D = self.head_dim
+        RD = self.rope_dim
+        q = torch.empty((T, H, D), dtype=qkv.dtype, device=qkv.device)
+        k = torch.empty((T, KVH, D), dtype=qkv.dtype, device=qkv.device)
+        v = torch.empty((T, KVH, D), dtype=qkv.dtype, device=qkv.device)
+        grid = (T * (H + 2 * KVH),)
+        _qkv_rope_kernel[grid](
+            qkv, qkv_bias if qkv_bias is not None else qkv, positions, q, k, v,
+            qkv.stride(0), qkv.stride(1), positions.stride(0),
+            NUM_HEADS=H, NUM_KV_HEADS=KVH, HEAD_DIM=D, ROPE_DIM=RD,
+            BLOCK_D=triton.next_power_of_2(D),
+            TWO_LOG2_BASE_OVER_ROPE=2.0 * math.log2(self.rope_base) / RD,
+            HAS_BIAS=qkv_bias is not None,
+            num_warps=1,
+        )
+        return (q, k, v)
