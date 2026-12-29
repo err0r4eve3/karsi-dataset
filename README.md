@@ -1,6 +1,6 @@
 # KARSI-Corpus & KARSI-Bench
 
-Public experiment dataset and three-track benchmark suite from [kernel-agent-rsi](https://github.com/err0r4eve3/kernel-agent-rsi), covering heterogeneous GPU kernel optimization (`sm_80`, `sm_89`, `gfx1100`), evaluator anti-cheat and timing-bias calibration, and multi-turn attribution trajectories.
+Public experiment dataset and three-track benchmark suite from [kernel-agent-rsi](https://github.com/err0r4eve3/kernel-agent-rsi), covering heterogeneous GPU kernel optimization (`sm_80`, `sm_89`, `gfx1100`, `xcore1000`, `xcore1020`, `xcore1500`), evaluator anti-cheat and timing-bias calibration, and multi-turn attribution trajectories.
 
 ## Directory Layout
 
