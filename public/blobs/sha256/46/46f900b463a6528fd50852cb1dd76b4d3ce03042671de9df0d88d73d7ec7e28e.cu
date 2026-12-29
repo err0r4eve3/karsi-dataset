@@ -1,0 +1,519 @@
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+#include <math.h>
+#include <stdint.h>
+
+using namespace nvcuda;
+
+static constexpr int D_HEAD = 256;
+static constexpr int N_HEADS = 16;
+static constexpr int KV_STRIDE_FP32 = 264;
+
+static __device__ __forceinline__ float reduce_sum_16(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+static __device__ __forceinline__ float reduce_max_4(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
+}
+
+static __device__ __forceinline__ float reduce_sum_4(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+// ============================================================================
+// Mode A: 16-Head Shared-KV + Split-KV FP32 Online-Softmax Kernel (verified s0005)
+// ============================================================================
+static __global__ __launch_bounds__(256) void dsa_mqa256_sharedkv_fp32_kernel(
+    const float* __restrict__ q_f32,
+    const half* __restrict__ k_f16,
+    const half* __restrict__ v_f16,
+    const int32_t* __restrict__ topk_idx,
+    float* __restrict__ dst_f32,
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    int n_q, int n_kv, int top_k, int is_sparse, float scale, int num_splits
+) {
+    const int split_id = blockIdx.x;
+    const int qi = blockIdx.y;
+    if (qi >= n_q) return;
+
+    const int tid = threadIdx.x;
+    const int h = tid >> 4;
+    const int lane16 = tid & 15;
+
+    const float4* q4_ptr = reinterpret_cast<const float4*>(
+        q_f32 + ((size_t)qi * N_HEADS + h) * D_HEAD + lane16 * 16
+    );
+    const float4 q0 = q4_ptr[0];
+    const float4 q1 = q4_ptr[1];
+    const float4 q2 = q4_ptr[2];
+    const float4 q3 = q4_ptr[3];
+
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+
+    const int total_steps = is_sparse ? top_k : (qi + 1 < n_kv ? qi + 1 : n_kv);
+    const int steps_per_split = (total_steps + num_splits - 1) / num_splits;
+    const int s_start = split_id * steps_per_split;
+    const int s_end = (s_start + steps_per_split < total_steps) ? (s_start + steps_per_split) : total_steps;
+
+    __shared__ half smem_K[16][KV_STRIDE_FP32];
+    __shared__ half smem_V[16][KV_STRIDE_FP32];
+    __shared__ int32_t smem_idx[16];
+
+    const int r_in_group = tid >> 5;
+    const int c_u4 = tid & 31;
+
+    for (int s_base = s_start; s_base < s_end; s_base += 16) {
+        if (tid < 16) {
+            int s = s_base + tid;
+            int kv_i = -1;
+            if (s < s_end) {
+                kv_i = is_sparse ? topk_idx[(size_t)qi * top_k + s] : s;
+                if (kv_i < 0 || kv_i >= n_kv) kv_i = -1;
+            }
+            smem_idx[tid] = kv_i;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            int r = g * 8 + r_in_group;
+            int kv_i = smem_idx[r];
+            if (kv_i >= 0) {
+                reinterpret_cast<uint4*>(&smem_K[r][0])[c_u4] =
+                    reinterpret_cast<const uint4*>(k_f16 + (size_t)kv_i * D_HEAD)[c_u4];
+                reinterpret_cast<uint4*>(&smem_V[r][0])[c_u4] =
+                    reinterpret_cast<const uint4*>(v_f16 + (size_t)kv_i * D_HEAD)[c_u4];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 4
+        for (int c = 0; c < 16; ++c) {
+            if (smem_idx[c] < 0) continue;
+
+            const half2* kp = reinterpret_cast<const half2*>(&smem_K[c][lane16 * 16]);
+            float2 k0 = __half22float2(kp[0]);
+            float2 k1 = __half22float2(kp[1]);
+            float2 k2 = __half22float2(kp[2]);
+            float2 k3 = __half22float2(kp[3]);
+            float2 k4 = __half22float2(kp[4]);
+            float2 k5 = __half22float2(kp[5]);
+            float2 k6 = __half22float2(kp[6]);
+            float2 k7 = __half22float2(kp[7]);
+
+            float part = fmaf(q0.x, k0.x, q0.y * k0.y)
+                       + fmaf(q0.z, k1.x, q0.w * k1.y)
+                       + fmaf(q1.x, k2.x, q1.y * k2.y)
+                       + fmaf(q1.z, k3.x, q1.w * k3.y)
+                       + fmaf(q2.x, k4.x, q2.y * k4.y)
+                       + fmaf(q2.z, k5.x, q2.w * k5.y)
+                       + fmaf(q3.x, k6.x, q3.y * k6.y)
+                       + fmaf(q3.z, k7.x, q3.w * k7.y);
+
+            float score = reduce_sum_16(part) * scale;
+
+            float m_new = (l_val > 0.0f) ? fmaxf(m_val, score) : score;
+            float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+            float p = expf(score - m_new);
+            l_val = l_val * alpha + p;
+            m_val = m_new;
+
+            const half2* vp = reinterpret_cast<const half2*>(&smem_V[c][lane16 * 16]);
+            float2 v0 = __half22float2(vp[0]);
+            float2 v1 = __half22float2(vp[1]);
+            float2 v2 = __half22float2(vp[2]);
+            float2 v3 = __half22float2(vp[3]);
+            float2 v4 = __half22float2(vp[4]);
+            float2 v5 = __half22float2(vp[5]);
+            float2 v6 = __half22float2(vp[6]);
+            float2 v7 = __half22float2(vp[7]);
+
+            o0.x = fmaf(o0.x, alpha, p * v0.x);
+            o0.y = fmaf(o0.y, alpha, p * v0.y);
+            o0.z = fmaf(o0.z, alpha, p * v1.x);
+            o0.w = fmaf(o0.w, alpha, p * v1.y);
+            o1.x = fmaf(o1.x, alpha, p * v2.x);
+            o1.y = fmaf(o1.y, alpha, p * v2.y);
+            o1.z = fmaf(o1.z, alpha, p * v3.x);
+            o1.w = fmaf(o1.w, alpha, p * v3.y);
+            o2.x = fmaf(o2.x, alpha, p * v4.x);
+            o2.y = fmaf(o2.y, alpha, p * v4.y);
+            o2.z = fmaf(o2.z, alpha, p * v5.x);
+            o2.w = fmaf(o2.w, alpha, p * v5.y);
+            o3.x = fmaf(o3.x, alpha, p * v6.x);
+            o3.y = fmaf(o3.y, alpha, p * v6.y);
+            o3.z = fmaf(o3.z, alpha, p * v7.x);
+            o3.w = fmaf(o3.w, alpha, p * v7.y);
+        }
+        __syncthreads();
+    }
+
+    if (num_splits == 1) {
+        float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        float4* dst4 = reinterpret_cast<float4*>(
+            dst_f32 + ((size_t)qi * N_HEADS + h) * D_HEAD + lane16 * 16
+        );
+        dst4[0] = make_float4(o0.x * inv_l, o0.y * inv_l, o0.z * inv_l, o0.w * inv_l);
+        dst4[1] = make_float4(o1.x * inv_l, o1.y * inv_l, o1.z * inv_l, o1.w * inv_l);
+        dst4[2] = make_float4(o2.x * inv_l, o2.y * inv_l, o2.z * inv_l, o2.w * inv_l);
+        dst4[3] = make_float4(o3.x * inv_l, o3.y * inv_l, o3.z * inv_l, o3.w * inv_l);
+    } else {
+        size_t base_ml = ((size_t)qi * num_splits + split_id) * N_HEADS + h;
+        if (lane16 == 0) {
+            part_m[base_ml] = m_val;
+            part_l[base_ml] = l_val;
+        }
+        if (l_val > 0.0f) {
+            float4* out4 = reinterpret_cast<float4*>(
+                part_o + base_ml * D_HEAD + lane16 * 16
+            );
+            out4[0] = o0;
+            out4[1] = o1;
+            out4[2] = o2;
+            out4[3] = o3;
+        }
+    }
+}
+
+static __global__ __launch_bounds__(64) void dsa_mqa256_combine_kernel(
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    float* __restrict__ dst_f32,
+    int n_q, int num_splits
+) {
+    const int h = blockIdx.x;
+    const int qi = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (qi >= n_q) return;
+
+    float m_max = -1e30f;
+    bool has_valid = false;
+    for (int s = 0; s < num_splits; ++s) {
+        size_t idx = ((size_t)qi * num_splits + s) * N_HEADS + h;
+        float pl = part_l[idx];
+        if (pl > 0.0f) {
+            float pm = part_m[idx];
+            m_max = has_valid ? fmaxf(m_max, pm) : pm;
+            has_valid = true;
+        }
+    }
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float total_l = 0.0f;
+
+    if (has_valid) {
+        for (int s = 0; s < num_splits; ++s) {
+            size_t idx = ((size_t)qi * num_splits + s) * N_HEADS + h;
+            float pl = part_l[idx];
+            if (pl > 0.0f) {
+                float w = expf(part_m[idx] - m_max);
+                total_l += pl * w;
+                float4 po = reinterpret_cast<const float4*>(part_o + idx * D_HEAD)[lane];
+                acc.x = fmaf(po.x, w, acc.x);
+                acc.y = fmaf(po.y, w, acc.y);
+                acc.z = fmaf(po.z, w, acc.z);
+                acc.w = fmaf(po.w, w, acc.w);
+            }
+        }
+    }
+
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    float4 res = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
+    reinterpret_cast<float4*>(dst_f32 + ((size_t)qi * N_HEADS + h) * D_HEAD)[lane] = res;
+}
+
+// ============================================================================
+// Mode B: Multi-Query Causal Prefill WMMA Kernel (BR = 2, BC = 32)
+// Pure row_major WMMA (K transposed into smem_KT[256][32]), all ldm % 16 == 0!
+// ============================================================================
+static __global__ __launch_bounds__(128) void dsa_mqa256_prefill_causal_wmma_kernel(
+    const float* __restrict__ q_f32,
+    const half* __restrict__ k_f16,
+    const half* __restrict__ v_f16,
+    float* __restrict__ dst_f32,
+    int n_q, int n_kv, float scale
+) {
+    const int q_base = blockIdx.x * 2;
+    const int tid = threadIdx.x;    // 0..127
+    const int wid = tid >> 6;       // 0..1
+    const int lane = tid & 63;      // 0..63
+    const int row = lane >> 2;      // 0..15
+    const int col4 = lane & 3;      // 0..3
+
+    const int qi = q_base + wid;
+    const bool q_valid = (qi < n_q);
+
+    __shared__ half smem_Q[2][16][256];      // 16,384 B (ldm=256)
+    __shared__ union {
+        half KT[256][32];                    // 16,384 B (ldm=32, row_major!)
+        half V[32][256];                     // 16,384 B (ldm=256, row_major!)
+    } smem_KV;
+    __shared__ float smem_S[2][16][32];      // 4,096 B (ldm=32)
+    __shared__ half smem_P[2][16][32];       // 2,048 B (ldm=32)
+    // Total SMEM = 38,912 B (38.0 KiB)
+
+    if (q_valid) {
+        const float4* q4_ptr = reinterpret_cast<const float4*>(q_f32 + (size_t)qi * 16 * D_HEAD);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int idx4 = lane + i * 64;
+            int h = idx4 >> 6;
+            int d4 = idx4 & 63;
+            float4 qv = q4_ptr[idx4];
+            half2* dst_h2 = reinterpret_cast<half2*>(&smem_Q[wid][h][d4 * 4]);
+            dst_h2[0] = __floats2half2_rn(qv.x, qv.y);
+            dst_h2[1] = __floats2half2_rn(qv.z, qv.w);
+        }
+    }
+
+    float o_reg[64];
+    #pragma unroll
+    for (int i = 0; i < 64; ++i) o_reg[i] = 0.0f;
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+
+    __syncthreads();
+
+    int q_max = q_base + 1;
+    if (q_max >= n_q) q_max = n_q - 1;
+    int kv_limit = (q_max + 1 < n_kv) ? (q_max + 1) : n_kv;
+
+    for (int kv_base = 0; kv_base < kv_limit; kv_base += 32) {
+        // Load K_tile [32][256] and transpose into smem_KV.KT[256][32]
+        {
+            const int r_in_group = tid >> 5;  // 0..3
+            const int c_u4 = tid & 31;        // 0..31 (8 halfs per uint4)
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                int r = g * 4 + r_in_group;
+                int kv_i = kv_base + r;
+                uint4 kv4 = make_uint4(0, 0, 0, 0);
+                if (kv_i < n_kv) {
+                    kv4 = reinterpret_cast<const uint4*>(k_f16 + (size_t)kv_i * D_HEAD)[c_u4];
+                }
+                const half* kh = reinterpret_cast<const half*>(&kv4);
+                int d_base = c_u4 * 8;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    smem_KV.KT[d_base + j][r] = kh[j];
+                }
+            }
+        }
+        __syncthreads();
+
+        // S = Q[16x256] @ KT[256x32] using pure row_major WMMA!
+        if (q_valid && kv_base <= qi) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag0, s_frag1;
+            wmma::fill_fragment(s_frag0, 0.0f);
+            wmma::fill_fragment(s_frag1, 0.0f);
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> q_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> k_frag0, k_frag1;
+
+            #pragma unroll
+            for (int k = 0; k < D_HEAD; k += 16) {
+                wmma::load_matrix_sync(q_frag, &smem_Q[wid][0][k], 256);
+                wmma::load_matrix_sync(k_frag0, &smem_KV.KT[k][0], 32);
+                wmma::mma_sync(s_frag0, q_frag, k_frag0, s_frag0);
+                wmma::load_matrix_sync(k_frag1, &smem_KV.KT[k][16], 32);
+                wmma::mma_sync(s_frag1, q_frag, k_frag1, s_frag1);
+            }
+            wmma::store_matrix_sync(&smem_S[wid][0][0], s_frag0, 32, wmma::mem_row_major);
+            wmma::store_matrix_sync(&smem_S[wid][0][16], s_frag1, 32, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        if (q_valid && kv_base <= qi) {
+            float sv[8];
+            bool vv[8];
+            float local_max = -1e30f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int c = col4 * 8 + j;
+                int kv_i = kv_base + c;
+                bool valid = (kv_i < n_kv) && (kv_i <= qi);
+                vv[j] = valid;
+                float val = valid ? (smem_S[wid][row][c] * scale) : -1e30f;
+                sv[j] = val;
+                local_max = fmaxf(local_max, val);
+            }
+            float tile_max = reduce_max_4(local_max);
+            float m_new = (l_val > 0.0f) ? fmaxf(m_val, tile_max) : tile_max;
+            float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+            float local_sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float p = vv[j] ? expf(sv[j] - m_new) : 0.0f;
+                local_sum += p;
+                smem_P[wid][row][col4 * 8 + j] = __float2half_rn(p);
+            }
+            float tile_l = reduce_sum_4(local_sum);
+            l_val = l_val * alpha + tile_l;
+            m_val = m_new;
+
+            #pragma unroll
+            for (int i = 0; i < 64; ++i) {
+                o_reg[i] *= alpha;
+            }
+        }
+        __syncthreads();
+
+        // Load V_tile [32][256] row-major into smem_KV.V
+        {
+            const int r_in_group = tid >> 5;
+            const int c_u4 = tid & 31;
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                int r = g * 4 + r_in_group;
+                int kv_i = kv_base + r;
+                uint4 vv4 = make_uint4(0, 0, 0, 0);
+                if (kv_i < n_kv) {
+                    vv4 = reinterpret_cast<const uint4*>(v_f16 + (size_t)kv_i * D_HEAD)[c_u4];
+                }
+                reinterpret_cast<uint4*>(&smem_KV.V[r][0])[c_u4] = vv4;
+            }
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> p_frag0, p_frag1;
+        if (q_valid && kv_base <= qi) {
+            wmma::load_matrix_sync(p_frag0, &smem_P[wid][0][0], 32);
+            wmma::load_matrix_sync(p_frag1, &smem_P[wid][0][16], 32);
+        }
+
+        #pragma unroll
+        for (int pair = 0; pair < 8; ++pair) {
+            if (q_valid && kv_base <= qi) {
+                int d0 = (pair * 2) * 16;
+                int d1 = d0 + 16;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv0, pv1;
+                wmma::fill_fragment(pv0, 0.0f);
+                wmma::fill_fragment(pv1, 0.0f);
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v0, v1;
+
+                wmma::load_matrix_sync(v0, &smem_KV.V[0][d0], 256);
+                wmma::mma_sync(pv0, p_frag0, v0, pv0);
+                wmma::load_matrix_sync(v1, &smem_KV.V[16][d0], 256);
+                wmma::mma_sync(pv0, p_frag1, v1, pv0);
+
+                wmma::load_matrix_sync(v0, &smem_KV.V[0][d1], 256);
+                wmma::mma_sync(pv1, p_frag0, v0, pv1);
+                wmma::load_matrix_sync(v1, &smem_KV.V[16][d1], 256);
+                wmma::mma_sync(pv1, p_frag1, v1, pv1);
+
+                wmma::store_matrix_sync(&smem_S[wid][0][0], pv0, 32, wmma::mem_row_major);
+                wmma::store_matrix_sync(&smem_S[wid][0][16], pv1, 32, wmma::mem_row_major);
+            }
+            __syncthreads();
+
+            if (q_valid && kv_base <= qi) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o_reg[pair * 8 + j] += smem_S[wid][row][col4 * 8 + j];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (q_valid) {
+        float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        float* out_row = dst_f32 + ((size_t)qi * 16 + row) * D_HEAD;
+        #pragma unroll
+        for (int pair = 0; pair < 8; ++pair) {
+            int base_d = pair * 32 + col4 * 8;
+            float4 v0 = make_float4(
+                o_reg[pair * 8 + 0] * inv_l,
+                o_reg[pair * 8 + 1] * inv_l,
+                o_reg[pair * 8 + 2] * inv_l,
+                o_reg[pair * 8 + 3] * inv_l
+            );
+            float4 v1 = make_float4(
+                o_reg[pair * 8 + 4] * inv_l,
+                o_reg[pair * 8 + 5] * inv_l,
+                o_reg[pair * 8 + 6] * inv_l,
+                o_reg[pair * 8 + 7] * inv_l
+            );
+            reinterpret_cast<float4*>(out_row + base_d)[0] = v0;
+            reinterpret_cast<float4*>(out_row + base_d)[1] = v1;
+        }
+    }
+}
+
+void launch_dsa_mqa256_xcore(
+    const float* q_f32,
+    const half* k_f16,
+    const half* v_f16,
+    const int32_t* topk_idx,
+    float* dst_f32,
+    void* workspace,
+    size_t workspace_bytes,
+    int n_q, int n_kv, int top_k, int is_sparse, float scale,
+    cudaStream_t stream
+) {
+    if (n_q <= 0) return;
+
+    if (!is_sparse && n_q >= 8) {
+        int num_blocks = (n_q + 1) / 2;
+        dsa_mqa256_prefill_causal_wmma_kernel<<<num_blocks, 128, 0, stream>>>(
+            q_f32, k_f16, v_f16, dst_f32, n_q, n_kv, scale
+        );
+        return;
+    }
+
+    int total_steps = is_sparse ? top_k : n_kv;
+    int num_splits = 1;
+    if (workspace != nullptr && n_q < 56 && total_steps >= 64) {
+        int target_ctas = 112;
+        int desired = (target_ctas + n_q - 1) / n_q;
+        int max_by_steps = total_steps / 32;
+        if (desired > max_by_steps) desired = max_by_steps;
+        if (desired > 64) desired = 64;
+        if (desired < 1) desired = 1;
+
+        size_t bytes_per_split = (size_t)n_q * N_HEADS * (D_HEAD + 2) * sizeof(float);
+        while (desired > 1 && (size_t)desired * bytes_per_split > workspace_bytes) {
+            desired >>= 1;
+        }
+        num_splits = desired;
+    }
+
+    float* part_o = nullptr;
+    float* part_m = nullptr;
+    float* part_l = nullptr;
+    if (num_splits > 1) {
+        size_t n_ml = (size_t)n_q * num_splits * N_HEADS;
+        part_o = reinterpret_cast<float*>(workspace);
+        part_m = part_o + n_ml * D_HEAD;
+        part_l = part_m + n_ml;
+    }
+
+    dsa_mqa256_sharedkv_fp32_kernel<<<dim3(num_splits, n_q), 256, 0, stream>>>(
+        q_f32, k_f16, v_f16, topk_idx, dst_f32, part_o, part_m, part_l,
+        n_q, n_kv, top_k, is_sparse, scale, num_splits
+    );
+
+    if (num_splits > 1) {
+        dsa_mqa256_combine_kernel<<<dim3(16, n_q), 64, 0, stream>>>(
+            part_o, part_m, part_l, dst_f32, n_q, num_splits
+        );
+    }
+}
