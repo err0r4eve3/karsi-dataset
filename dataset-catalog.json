@@ -1,7 +1,7 @@
 {
   "schema": "karsi-bench-suite/v1",
   "corpus_schema": "karsi-corpus/v1",
-  "total_files_inspected": 20478,
+  "total_files_inspected": 36395,
   "tar_archives_inspected": 142,
   "sqlite_dbs_inspected": 446,
   "total_deduped_runs": 1154,
@@ -41,7 +41,7 @@
   },
   "benchmark_suite": {
     "schema": "karsi-bench-suite/v1",
-    "generated_at": "2026-12-29T07:49:46Z",
+    "generated_at": "2026-12-29T07:53:08Z",
     "calib_case_count": 163,
     "calib_reversal_pairs": 46,
     "campaign_task_count": 20,
