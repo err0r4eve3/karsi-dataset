@@ -3,28 +3,28 @@
   "corpus_schema": "karsi-corpus/v1",
   "total_files_inspected": 131224,
   "tar_archives_inspected": 146,
-  "sqlite_dbs_inspected": 514,
-  "total_deduped_runs": 1422,
-  "public_runs": 1422,
+  "sqlite_dbs_inspected": 515,
+  "total_deduped_runs": 1431,
+  "public_runs": 1431,
   "private_runs_isolated": 0,
-  "total_steps": 1918,
-  "public_steps": 1918,
+  "total_steps": 1963,
+  "public_steps": 1963,
   "total_measurements": 28250,
   "public_measurements": 28250,
-  "total_source_blobs": 1086,
-  "public_source_blobs": 1086,
-  "db_inline_source_campaigns": 165,
+  "total_source_blobs": 1122,
+  "public_source_blobs": 1122,
+  "db_inline_source_campaigns": 174,
   "backfilled_source_campaigns": 72,
-  "full_source_campaigns": 226,
+  "full_source_campaigns": 235,
   "public_by_record_kind": {
     "abba_judge": 339,
-    "campaign": 266,
+    "campaign": 275,
     "hardware_evidence": 581,
     "profiler_bench": 7,
     "timing_control": 229
   },
   "public_by_origin_regime": {
-    "autonomous_agent": 556,
+    "autonomous_agent": 565,
     "calibration_control": 607,
     "manual_tuning": 204,
     "prewritten_stress": 34,
@@ -39,26 +39,26 @@
     "synthetic": 1,
     "unspecified": 9,
     "xcore1000": 1,
-    "xcore1020": 374,
+    "xcore1020": 383,
     "xcore1500": 13
   },
   "benchmark_suite": {
     "schema": "karsi-bench-suite/v1",
-    "generated_at": "2026-12-29T20:31:18Z",
-    "calib_case_count": 224,
+    "generated_at": "2026-12-30T11:30:57Z",
+    "calib_case_count": 232,
     "calib_reversal_pairs": 46,
     "campaign_task_count": 20,
     "campaign_core8_count": 8,
-    "evol_sample_count": 1105,
+    "evol_sample_count": 1144,
     "evol_by_split": {
-      "failure_recovery": 131,
-      "kb_holdout_eval": 228,
-      "rlvr_confirmed": 746
+      "failure_recovery": 138,
+      "kb_holdout_eval": 252,
+      "rlvr_confirmed": 754
     },
     "track_checksums": {
-      "calib-bench/calib_cases.jsonl": "f7e5c2133d490737c8ec7ac5e704ceef228e9da331a925111dd624e18f77be00",
-      "campaign-bench/tasks.jsonl": "df28ad45d394865a2720c892a3299f0a6527f2fcc30fe6e70d3e2129a8f9ef5c",
-      "evol-corpus/evol_trajectories.jsonl": "11e1fb1e4e169c28f496f13d634c9b2affe0ccdce7c4183009026cfe761c04ad"
+      "calib-bench/calib_cases.jsonl": "4b079f65805f44d96f110f67496d0cf5359c9caf7efab45a808eb0611034cab2",
+      "campaign-bench/tasks.jsonl": "baf67e444e4e6a80eb0bb8d7f2eb32208b5b43fc52afdbb14502b5056a69b69d",
+      "evol-corpus/evol_trajectories.jsonl": "adc3dbff56df98c1a45fc0c4593d48644d03562c3c9b52d887074dc4a44032dc"
     }
   },
   "core8_task_ids": [
