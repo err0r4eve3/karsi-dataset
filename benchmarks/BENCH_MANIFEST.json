@@ -1,6 +1,6 @@
 {
   "schema": "karsi-bench-suite/v1",
-  "generated_at": "2026-12-31T07:37:16Z",
+  "generated_at": "2026-12-31T14:50:29Z",
   "calib_case_count": 242,
   "calib_reversal_pairs": 46,
   "campaign_task_count": 20,
@@ -13,7 +13,7 @@
   },
   "track_checksums": {
     "calib-bench/calib_cases.jsonl": "7652b51edea4f1e70b060d472aa2cc1376f420cb2a51752e2608b9833b2ecdb5",
-    "campaign-bench/tasks.jsonl": "929e10898c43f31a688193d55286f1bc89a4063675db2e0d9a89040a085bbb22",
+    "campaign-bench/tasks.jsonl": "cfd7af9a309321d91c047c0e237bda2ba8330bd1cda1ddef74cfe0c4cbfd4774",
     "evol-corpus/evol_trajectories.jsonl": "4fc2f4709d228cba57ff4c368d2431a63a1a3c612d93564b71f1e809c0be76c5"
   }
 }
