@@ -1,19 +1,19 @@
 {
   "schema": "karsi-bench-suite/v1",
-  "generated_at": "2026-12-31T04:03:30Z",
-  "calib_case_count": 241,
+  "generated_at": "2026-12-31T07:37:16Z",
+  "calib_case_count": 242,
   "calib_reversal_pairs": 46,
   "campaign_task_count": 20,
   "campaign_core8_count": 8,
-  "evol_sample_count": 1179,
+  "evol_sample_count": 1182,
   "evol_by_split": {
-    "failure_recovery": 147,
+    "failure_recovery": 150,
     "kb_holdout_eval": 267,
     "rlvr_confirmed": 765
   },
   "track_checksums": {
-    "calib-bench/calib_cases.jsonl": "91e9bb6d940529ed534871802cb81513d09738254c09945f6df7a60b08e65882",
+    "calib-bench/calib_cases.jsonl": "7652b51edea4f1e70b060d472aa2cc1376f420cb2a51752e2608b9833b2ecdb5",
     "campaign-bench/tasks.jsonl": "929e10898c43f31a688193d55286f1bc89a4063675db2e0d9a89040a085bbb22",
-    "evol-corpus/evol_trajectories.jsonl": "0bcd8459c4e7765c09c731fe515d1a41ac3e715ef64363fb8178d843cd03d78b"
+    "evol-corpus/evol_trajectories.jsonl": "4fc2f4709d228cba57ff4c368d2431a63a1a3c612d93564b71f1e809c0be76c5"
   }
 }
