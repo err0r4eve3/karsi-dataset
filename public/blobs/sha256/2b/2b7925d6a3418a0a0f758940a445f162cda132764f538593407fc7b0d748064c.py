@@ -1,0 +1,181 @@
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _paged_decode_attn(
+    q_ptr, k_ptr, v_ptr, bt_ptr, sl_ptr, o_ptr,
+    stride_qs, stride_qh, stride_qd,
+    stride_kb, stride_kh, stride_kc, stride_kt, stride_ke,
+    stride_vb, stride_vh, stride_vd, stride_vt,
+    stride_os, stride_oh, stride_od,
+    stride_bts,
+    scale,
+    NQ_PER_KV,
+    HS: tl.constexpr, BS: tl.constexpr, KD4: tl.constexpr, CH: tl.constexpr,
+    BLOCK_N: tl.constexpr, BT_COLS: tl.constexpr,
+):
+    seq_idx = tl.program_id(0)
+    head = tl.program_id(1)
+    kvh = (head // NQ_PER_KV).to(tl.int64)
+    ctx = tl.load(sl_ptr + seq_idx).to(tl.int32)
+    offs_j = tl.arange(0, HS)
+    offs_c = tl.arange(0, CH)
+    offs_e = tl.arange(0, KD4)
+    q3 = tl.load(q_ptr + seq_idx * stride_qs + head * stride_qh + (offs_c[:, None] * KD4 + offs_e[None, :]) * stride_qd).to(tl.float32) * scale
+    m_i = -float("inf")
+    l_i = 0.0
+    acc = tl.zeros([HS], dtype=tl.float32)
+    for start in range(0, ctx, BLOCK_N):
+        offs_p = start + tl.arange(0, BLOCK_N)
+        pmask = offs_p < ctx
+        col = offs_p // BS
+        lmask = pmask & (col < BT_COLS)
+        b = tl.load(bt_ptr + seq_idx * stride_bts + col, mask=lmask, other=0).to(tl.int64)
+        toks = (offs_p % BS).to(tl.int64)
+        kbase = b * stride_kb + kvh * stride_kh + toks * stride_kt
+        k3 = tl.load(
+            k_ptr + offs_c[:, None, None] * stride_kc + kbase[None, :, None] + offs_e[None, None, :] * stride_ke,
+            mask=lmask[None, :, None], other=0.0,
+        ).to(tl.float32)
+        s = tl.sum(tl.sum(q3[:, None, :] * k3, axis=2), axis=0)
+        s = tl.where(lmask, s, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(s, axis=0))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(s - m_new)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+        voff = b * stride_vb + kvh * stride_vh + toks * stride_vt
+        v = tl.load(v_ptr + offs_j[:, None] * stride_vd + voff[None, :], mask=lmask[None, :], other=0.0).to(tl.float32)
+        acc = acc * alpha + tl.sum(p[None, :] * v, axis=1)
+        m_i = m_new
+    l_safe = tl.where(l_i > 0.0, l_i, 1.0)
+    out = (acc / l_safe).to(o_ptr.dtype.element_ty)
+    tl.store(o_ptr + seq_idx * stride_os + head * stride_oh + offs_j * stride_od, out)
+
+
+@triton.jit
+def _paged_decode_attn_split(
+    q_ptr, k_ptr, v_ptr, bt_ptr, sl_ptr, sc_ptr,
+    stride_qs, stride_qh, stride_qd,
+    stride_kb, stride_kh, stride_kc, stride_kt, stride_ke,
+    stride_vb, stride_vh, stride_vd, stride_vt,
+    stride_bts,
+    stride_ss, stride_sh, stride_sp,
+    scale, NQ_PER_KV,
+    HS: tl.constexpr, BS: tl.constexpr, KD4: tl.constexpr,
+    BLOCK_N: tl.constexpr, BT_COLS: tl.constexpr, SPLITS: tl.constexpr, CH: tl.constexpr,
+):
+    seq_idx = tl.program_id(0)
+    head = tl.program_id(1)
+    split = tl.program_id(2)
+    kvh = (head // NQ_PER_KV).to(tl.int64)
+    ctx = tl.load(sl_ptr + seq_idx).to(tl.int32)
+    chunk = (ctx + SPLITS - 1) // SPLITS
+    start = split * chunk
+    end = tl.minimum(start + chunk, ctx)
+    offs_j = tl.arange(0, HS)
+    offs_c = tl.arange(0, CH)
+    offs_e = tl.arange(0, KD4)
+    q3 = tl.load(q_ptr + seq_idx * stride_qs + head * stride_qh + (offs_c[:, None] * KD4 + offs_e[None, :]) * stride_qd).to(tl.float32) * scale
+    m_i = -float("inf")
+    l_i = 0.0
+    acc = tl.zeros([HS], dtype=tl.float32)
+    for p0 in range(start, end, BLOCK_N):
+        offs_p = p0 + tl.arange(0, BLOCK_N)
+        pmask = offs_p < end
+        col = offs_p // BS
+        lmask = pmask & (col < BT_COLS)
+        b = tl.load(bt_ptr + seq_idx * stride_bts + col, mask=lmask, other=0).to(tl.int64)
+        toks = (offs_p % BS).to(tl.int64)
+        kbase = b * stride_kb + kvh * stride_kh + toks * stride_kt
+        k3 = tl.load(k_ptr + offs_c[:, None, None] * stride_kc + kbase[None, :, None] + offs_e[None, None, :] * stride_ke, mask=lmask[None, :, None], other=0.0).to(tl.float32)
+        s = tl.sum(tl.sum(q3[:, None, :] * k3, axis=2), axis=0)
+        s = tl.where(lmask, s, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(s, axis=0))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(s - m_new)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+        voff = b * stride_vb + kvh * stride_vh + toks * stride_vt
+        v = tl.load(v_ptr + offs_j[:, None] * stride_vd + voff[None, :], mask=lmask[None, :], other=0.0).to(tl.float32)
+        acc = acc * alpha + tl.sum(p[None, :] * v, axis=1)
+        m_i = m_new
+    sbase = seq_idx * stride_ss + head * stride_sh + split * stride_sp
+    tl.store(sc_ptr + sbase, m_i)
+    tl.store(sc_ptr + sbase + 1, l_i)
+    tl.store(sc_ptr + sbase + 2 + offs_j, acc)
+
+
+@triton.jit
+def _paged_decode_attn_combine(
+    sc_ptr, o_ptr,
+    stride_ss, stride_sh, stride_sp,
+    stride_os, stride_oh, stride_od,
+    HS: tl.constexpr, SPLITS: tl.constexpr,
+):
+    seq_idx = tl.program_id(0)
+    head = tl.program_id(1)
+    offs_s = tl.arange(0, SPLITS)
+    offs_j = tl.arange(0, HS)
+    base = seq_idx * stride_ss + head * stride_sh + offs_s * stride_sp
+    m = tl.load(sc_ptr + base)
+    l = tl.load(sc_ptr + base + 1)
+    M = tl.max(m, axis=0)
+    w = tl.where(m > -float("inf"), tl.exp(m - M), 0.0)
+    l_tot = tl.sum(w * l, axis=0)
+    acc = tl.load(sc_ptr + base[:, None] + 2 + offs_j[None, :])
+    out = tl.sum(w[:, None] * acc, axis=0)
+    l_safe = tl.where(l_tot > 0.0, l_tot, 1.0)
+    out = (out / l_safe).to(o_ptr.dtype.element_ty)
+    tl.store(o_ptr + seq_idx * stride_os + head * stride_oh + offs_j * stride_od, out)
+
+class Model(nn.Module):
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, query: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, block_tables: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor:
+        (num_seqs, num_query_heads, head_size) = query.shape
+        num_kv_heads = v_cache.shape[1]
+        block_size = v_cache.shape[3]
+        num_queries_per_kv = num_query_heads // num_kv_heads
+        scale = head_size ** (-0.5)
+        output = torch.empty_like(query)
+        progs = num_seqs * num_query_heads
+        if progs >= 768:
+            _paged_decode_attn[(num_seqs, num_query_heads)](
+                query, k_cache, v_cache, block_tables, seq_lens, output,
+                query.stride(0), query.stride(1), query.stride(2),
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3), k_cache.stride(4),
+                v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
+                output.stride(0), output.stride(1), output.stride(2),
+                block_tables.stride(0),
+                scale, num_queries_per_kv,
+                HS=head_size, BS=block_size, KD4=k_cache.shape[4], CH=head_size // k_cache.shape[4],
+                BLOCK_N=16, BT_COLS=block_tables.shape[1],
+                num_warps=4, num_stages=1,
+            )
+            return output
+        splits = 4 if progs >= 256 else 8
+        scratch = torch.empty((num_seqs, num_query_heads, splits, head_size + 2), dtype=torch.float32, device=query.device)
+        _paged_decode_attn_split[(num_seqs, num_query_heads, splits)](
+            query, k_cache, v_cache, block_tables, seq_lens, scratch,
+            query.stride(0), query.stride(1), query.stride(2),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3), k_cache.stride(4),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),
+            block_tables.stride(0),
+            scratch.stride(0), scratch.stride(1), scratch.stride(2),
+            scale, num_queries_per_kv,
+            HS=head_size, BS=block_size, KD4=k_cache.shape[4], CH=head_size // k_cache.shape[4],
+            BLOCK_N=16, BT_COLS=block_tables.shape[1], SPLITS=splits,
+            num_warps=4, num_stages=1,
+        )
+        _paged_decode_attn_combine[(num_seqs, num_query_heads)](
+            scratch, output,
+            scratch.stride(0), scratch.stride(1), scratch.stride(2),
+            output.stride(0), output.stride(1), output.stride(2),
+            HS=head_size, SPLITS=splits,
+            num_warps=4, num_stages=1,
+        )
+        return output
